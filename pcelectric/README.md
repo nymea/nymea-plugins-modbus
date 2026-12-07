@@ -26,6 +26,23 @@ RFID variant after the meter configuration has been determined. Discovery does
 not rely only on the advertised product name. If a configuration is ambiguous,
 discovery selects the meter-equipped device type.
 
+## Charging access on RFID wallboxes
+
+The existing **RFID operating mode** setting remains the stored source of truth.
+Nymea exposes it as the `accessMode` state:
+
+| RFID operating mode | Charging access | Authorization |
+| --- | --- | --- |
+| `0 | Disabled` | `free` | Charging does not require nymea RFID authorization; the reader is off. |
+| `1 | Remote` | `rfid` | Nymea RFID tags and app authorization are accepted. |
+| `2 | Local` | `internal` | The wallbox controls authorization locally. |
+
+Changing charging access requires a connected, confirmed unplugged wallbox.
+Nymea publishes the new mode only after the hardware write and readback succeed;
+failed changes leave the accepted mode in place. The
+`rfidEnrollmentAvailable` state is true only in Remote mode when the wallbox is
+ready and unplugged. Enrollment never temporarily changes Disabled mode.
+
 All device types support the common wallbox functions, including:
 
 - enabling and disabling charging;

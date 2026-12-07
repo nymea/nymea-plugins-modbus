@@ -568,6 +568,8 @@ private slots:
     void rfidEnrollmentActivationRequiresLearnFeedback()
     {
         DelayedModbusServer server(10);
+        server.setReadValue(100, 1);
+        server.setReadValue(209, 1);
         QVERIFY(server.listen(QHostAddress::LocalHost));
 
         RfidTestWallbox wallbox(QHostAddress::LocalHost, server.serverPort(), 1);
@@ -576,6 +578,7 @@ private slots:
         QSignalSpy finishedSpy(&wallbox, &PceWallbox::rfidEnrollmentChangeFinished);
         QVERIFY(wallbox.connectDevice());
         QTRY_VERIFY_WITH_TIMEOUT(wallbox.operational(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(wallbox.rfidEnrollmentAvailable(), 5000);
 
         server.failNextWrite(210);
         QVERIFY(wallbox.setRfidEnrollmentActive(true));
@@ -601,9 +604,56 @@ private slots:
         wallbox.disconnectDevice();
     }
 
+    void rfidEnrollmentRequiresConfirmedRemoteMode()
+    {
+        DelayedModbusServer server(10);
+        server.setReadValue(100, 1);
+        server.setReadValue(209, 0);
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+
+        RfidTestWallbox wallbox(QHostAddress::LocalHost, server.serverPort(), 1);
+        wallbox.setRfidEnabled(true);
+        QVERIFY(wallbox.connectDevice());
+        QTRY_VERIFY_WITH_TIMEOUT(wallbox.operational(), 5000);
+        QVERIFY(!wallbox.rfidEnrollmentAvailable());
+        QVERIFY(!wallbox.setRfidEnrollmentActive(true));
+        QVERIFY(!wallbox.rfidEnrollmentActive());
+
+        QSignalSpy modeSpy(&wallbox, &PceWallbox::rfidOperatingModeChangeFinished);
+        QVERIFY(wallbox.changeRfidOperatingMode(PceWallbox::RfidOperatingModeRemote));
+        QTRY_COMPARE_WITH_TIMEOUT(modeSpy.size(), 1, 3000);
+        QCOMPARE(modeSpy.first().at(1).toBool(), true);
+        QVERIFY(wallbox.rfidEnrollmentAvailable());
+        wallbox.disconnectDevice();
+    }
+
+    void failedRfidModeWriteRestoresRemoteMode()
+    {
+        DelayedModbusServer server(10);
+        server.setReadValue(100, 1);
+        server.setReadValue(209, 1);
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+
+        RfidTestWallbox wallbox(QHostAddress::LocalHost, server.serverPort(), 1);
+        wallbox.setRfidEnabled(true);
+        QVERIFY(wallbox.connectDevice());
+        QTRY_VERIFY_WITH_TIMEOUT(wallbox.rfidEnrollmentAvailable(), 5000);
+
+        QSignalSpy modeSpy(&wallbox, &PceWallbox::rfidOperatingModeChangeFinished);
+        server.failNextWrite(209);
+        QVERIFY(wallbox.changeRfidOperatingMode(PceWallbox::RfidOperatingModeDisabled));
+        QTRY_COMPARE_WITH_TIMEOUT(modeSpy.size(), 1, 3000);
+        QCOMPARE(modeSpy.first().at(1).toBool(), false);
+        QCOMPARE(wallbox.rfidOperatingMode(), PceWallbox::RfidOperatingModeRemote);
+        QVERIFY(wallbox.rfidEnrollmentAvailable());
+        wallbox.disconnectDevice();
+    }
+
     void rfidEnrollmentCancellationClearsPendingScan()
     {
         DelayedModbusServer server(10);
+        server.setReadValue(100, 1);
+        server.setReadValue(209, 1);
         QVERIFY(server.listen(QHostAddress::LocalHost));
 
         RfidTestWallbox wallbox(QHostAddress::LocalHost, server.serverPort(), 1);
@@ -639,6 +689,8 @@ private slots:
     void rfidEnrollmentArmingRaceNeverUsesSessionRegister()
     {
         DelayedModbusServer server(200);
+        server.setReadValue(100, 1);
+        server.setReadValue(209, 1);
         QVERIFY(server.listen(QHostAddress::LocalHost));
 
         RfidTestWallbox wallbox(QHostAddress::LocalHost, server.serverPort(), 1);
@@ -667,6 +719,8 @@ private slots:
     void rfidEnrollmentDisarmingRaceNeverUsesSessionRegister()
     {
         DelayedModbusServer server(10);
+        server.setReadValue(100, 1);
+        server.setReadValue(209, 1);
         QVERIFY(server.listen(QHostAddress::LocalHost));
 
         RfidTestWallbox wallbox(QHostAddress::LocalHost, server.serverPort(), 1);
@@ -706,6 +760,8 @@ private slots:
         QFETCH(bool, approved);
 
         DelayedModbusServer server(10);
+        server.setReadValue(100, 1);
+        server.setReadValue(209, 1);
         QVERIFY(server.listen(QHostAddress::LocalHost));
 
         RfidTestWallbox wallbox(QHostAddress::LocalHost, server.serverPort(), 1);
@@ -745,6 +801,8 @@ private slots:
     void disconnectResetsRfidEnrollment()
     {
         DelayedModbusServer server(10);
+        server.setReadValue(100, 1);
+        server.setReadValue(209, 1);
         QVERIFY(server.listen(QHostAddress::LocalHost));
 
         RfidTestWallbox wallbox(QHostAddress::LocalHost, server.serverPort(), 1);
@@ -753,6 +811,7 @@ private slots:
         QSignalSpy finishedSpy(&wallbox, &PceWallbox::rfidEnrollmentChangeFinished);
         QVERIFY(wallbox.connectDevice());
         QTRY_VERIFY_WITH_TIMEOUT(wallbox.operational(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(wallbox.rfidEnrollmentAvailable(), 5000);
         QVERIFY(wallbox.setRfidEnrollmentActive(true));
         QTRY_COMPARE_WITH_TIMEOUT(finishedSpy.size(), 1, 3000);
         QVERIFY(wallbox.rfidEnrollmentActive());

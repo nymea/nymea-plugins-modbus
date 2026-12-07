@@ -101,6 +101,37 @@ bool rfidOperatingModeFromSettingValue(const QString &value, EV11ModbusTcpConnec
     return true;
 }
 
+QString accessModeFromOperatingMode(EV11ModbusTcpConnection::RfidOperatingMode mode)
+{
+    switch (mode) {
+    case EV11ModbusTcpConnection::RfidOperatingModeDisabled: return QStringLiteral("free");
+    case EV11ModbusTcpConnection::RfidOperatingModeRemote: return QStringLiteral("rfid");
+    case EV11ModbusTcpConnection::RfidOperatingModeLocal: return QStringLiteral("internal");
+    }
+    return QString();
+}
+
+bool operatingModeFromAccessMode(const QString &value, EV11ModbusTcpConnection::RfidOperatingMode *mode)
+{
+    if (value == QStringLiteral("free"))
+        *mode = EV11ModbusTcpConnection::RfidOperatingModeDisabled;
+    else if (value == QStringLiteral("rfid"))
+        *mode = EV11ModbusTcpConnection::RfidOperatingModeRemote;
+    else if (value == QStringLiteral("internal"))
+        *mode = EV11ModbusTcpConnection::RfidOperatingModeLocal;
+    else
+        return false;
+    return true;
+}
+
+QString settingValueFromAccessMode(const QString &mode)
+{
+    if (mode == QStringLiteral("free")) return QStringLiteral("0 | Disabled");
+    if (mode == QStringLiteral("rfid")) return QStringLiteral("1 | Remote");
+    if (mode == QStringLiteral("internal")) return QStringLiteral("2 | Local");
+    return QString();
+}
+
 bool isRfidThingClass(const ThingClassId &thingClassId)
 {
     return thingClassId == ev11RfidThingClassId
@@ -115,6 +146,75 @@ bool isMeterThingClass(const ThingClassId &thingClassId)
 }
 
 IntegrationPluginPcElectric::IntegrationPluginPcElectric() {}
+
+void IntegrationPluginPcElectric::publishAccessMode(Thing *thing, const QString &mode)
+{
+    thing->setStateValue("accessMode", mode);
+    m_accessModeSettingUpdates.insert(thing);
+    thing->setSettingValue("rfidOperatingMode", settingValueFromAccessMode(mode));
+    m_accessModeSettingUpdates.remove(thing);
+    updateEnrollmentAvailability(thing);
+}
+
+void IntegrationPluginPcElectric::updateEnrollmentAvailability(Thing *thing)
+{
+    if (!isRfidThingClass(thing->thingClassId()))
+        return;
+    PceWallbox *connection = m_connections.value(thing);
+    thing->setStateValue("rfidEnrollmentAvailable", connection && connection->rfidEnrollmentAvailable()
+                         && !m_accessModeChangesInProgress.contains(thing)
+                         && thing->stateValue("accessMode").toString() == QStringLiteral("rfid"));
+}
+
+void IntegrationPluginPcElectric::requestAccessMode(Thing *thing, const QString &mode, ThingActionInfo *info)
+{
+    EV11ModbusTcpConnection::RfidOperatingMode hardwareMode;
+    PceWallbox *connection = m_connections.value(thing);
+    const QString acceptedMode = thing->stateValue("accessMode").toString();
+    const auto fail = [this, thing, acceptedMode, info](Thing::ThingError error) {
+        publishAccessMode(thing, acceptedMode);
+        if (info)
+            info->finish(error);
+    };
+    if (!operatingModeFromAccessMode(mode, &hardwareMode)) {
+        fail(Thing::ThingErrorInvalidParameter);
+        return;
+    }
+    if (mode == acceptedMode) {
+        publishAccessMode(thing, acceptedMode);
+        if (info)
+            info->finish(Thing::ThingErrorNoError);
+        return;
+    }
+    if (!connection || !connection->operational() || !connection->reachable()
+            || m_accessModeChangesInProgress.contains(thing)
+            || (connection->chargingState() != PceWallbox::ChargingStateA1
+                && connection->chargingState() != PceWallbox::ChargingStateA2)) {
+        fail(Thing::ThingErrorHardwareNotAvailable);
+        return;
+    }
+
+    m_accessModeChangesInProgress.insert(thing);
+    updateEnrollmentAvailability(thing);
+    QPointer<ThingActionInfo> guardedInfo(info);
+    const auto completion = std::make_shared<QMetaObject::Connection>();
+    *completion = connect(connection, &PceWallbox::rfidOperatingModeChangeFinished, thing,
+                          [this, thing, connection, mode, acceptedMode, guardedInfo, completion]
+                          (EV11ModbusTcpConnection::RfidOperatingMode, bool success) {
+        disconnect(*completion);
+        if (m_connections.value(thing) != connection)
+            return;
+        m_accessModeChangesInProgress.remove(thing);
+        publishAccessMode(thing, success ? mode : acceptedMode);
+        if (guardedInfo)
+            guardedInfo->finish(success ? Thing::ThingErrorNoError : Thing::ThingErrorHardwareFailure);
+    });
+    if (!connection->changeRfidOperatingMode(hardwareMode)) {
+        disconnect(*completion);
+        m_accessModeChangesInProgress.remove(thing);
+        fail(Thing::ThingErrorHardwareNotAvailable);
+    }
+}
 
 void IntegrationPluginPcElectric::init()
 {
@@ -260,6 +360,7 @@ void IntegrationPluginPcElectric::setupThing(ThingSetupInfo *info)
 
     if (m_connections.contains(thing)) {
         qCInfo(dcPcElectric()) << "Reconfiguring existing thing" << thing->name();
+        m_accessModeChangesInProgress.remove(thing);
         PceWallbox *oldConnection = m_connections.take(thing);
         oldConnection->disconnectDevice();
         oldConnection->deleteLater();
@@ -357,6 +458,8 @@ void IntegrationPluginPcElectric::postSetupThing(Thing *thing)
 void IntegrationPluginPcElectric::thingRemoved(Thing *thing)
 {
     qCInfo(dcPcElectric()) << "Thing removed" << thing->name();
+    m_accessModeSettingUpdates.remove(thing);
+    m_accessModeChangesInProgress.remove(thing);
 
     if (m_connections.contains(thing)) {
         PceWallbox *connection = m_connections.take(thing);
@@ -397,6 +500,9 @@ void IntegrationPluginPcElectric::executeAction(ThingActionInfo *info)
     } else if (actionTypeId == ev11RfidRfidEnrollmentActiveActionTypeId
                || actionTypeId == ev11RfidNoMeterRfidEnrollmentActiveActionTypeId) {
         actionName = QStringLiteral("set RFID enrollment");
+    } else if (actionTypeId == ev11RfidAccessModeActionTypeId
+               || actionTypeId == ev11RfidNoMeterAccessModeActionTypeId) {
+        actionName = QStringLiteral("set charging access");
     } else if (actionTypeId == ev11RfidTagAcceptedActionTypeId
                || actionTypeId == ev11RfidNoMeterTagAcceptedActionTypeId) {
         actionName = QStringLiteral("accept RFID tag");
@@ -469,12 +575,24 @@ void IntegrationPluginPcElectric::executeAction(ThingActionInfo *info)
     }
 
     PceWallbox *connection = m_connections.value(thing);
+    if (actionTypeId == ev11RfidAccessModeActionTypeId
+        || actionTypeId == ev11RfidNoMeterAccessModeActionTypeId) {
+        const ParamTypeId modeParamTypeId = actionTypeId == ev11RfidAccessModeActionTypeId
+                ? ev11RfidAccessModeActionAccessModeParamTypeId
+                : ev11RfidNoMeterAccessModeActionAccessModeParamTypeId;
+        requestAccessMode(thing, info->action().paramValue(modeParamTypeId).toString(), info);
+        return;
+    }
     if (actionTypeId == ev11RfidRfidEnrollmentActiveActionTypeId
         || actionTypeId == ev11RfidNoMeterRfidEnrollmentActiveActionTypeId) {
         const ParamTypeId enrollmentParamTypeId = actionTypeId == ev11RfidRfidEnrollmentActiveActionTypeId
                 ? ev11RfidRfidEnrollmentActiveActionRfidEnrollmentActiveParamTypeId
                 : ev11RfidNoMeterRfidEnrollmentActiveActionRfidEnrollmentActiveParamTypeId;
         const bool active = info->action().paramValue(enrollmentParamTypeId).toBool();
+        if (active && !thing->stateValue("rfidEnrollmentAvailable").toBool()) {
+            info->finish(Thing::ThingErrorHardwareNotAvailable);
+            return;
+        }
         if (!connection) {
             if (!active)
                 thing->setStateValue("rfidEnrollmentActive", false);
@@ -731,6 +849,7 @@ void IntegrationPluginPcElectric::setupConnection(ThingSetupInfo *info)
         }
         if (!reachable && isRfidThingClass(thing->thingClassId()))
             thing->setStateValue("rfidEnrollmentActive", false);
+        updateEnrollmentAvailability(thing);
 
         if (!reachable && wasConnected && !isStaticThing(thing)) {
             const QHostAddress failedAddress = connection->modbusTcpMaster()->hostAddress();
@@ -863,7 +982,7 @@ void IntegrationPluginPcElectric::setupConnection(ThingSetupInfo *info)
         if (isRfidThingClass(thing->thingClassId())) {
             const auto initializationConnection = std::make_shared<QMetaObject::Connection>();
             *initializationConnection = connect(connection, &PceWallbox::rfidInitializationFinished, thing,
-                    [thing, connection, initializationConnection](bool rfidReady) {
+                    [this, thing, connection, initializationConnection](bool rfidReady) {
                 QObject::disconnect(*initializationConnection);
                 if (!rfidReady) {
                     qCWarning(dcPcElectric()) << "Could not confirm the requested RFID operating mode.";
@@ -872,6 +991,7 @@ void IntegrationPluginPcElectric::setupConnection(ThingSetupInfo *info)
                 }
                 connection->startOperationalMode();
                 thing->setStateValue("connected", true);
+                publishAccessMode(thing, accessModeFromOperatingMode(connection->rfidOperatingMode()));
             });
 
             EV11ModbusTcpConnection::RfidOperatingMode operatingMode = EV11ModbusTcpConnection::RfidOperatingModeRemote;
@@ -938,6 +1058,7 @@ void IntegrationPluginPcElectric::setupConnection(ThingSetupInfo *info)
             && connection->chargingState() < PceWallbox::ChargingStateError;
         const bool wasPluggedIn = thing->stateValue("pluggedIn").toBool();
         thing->setStateValue("pluggedIn", pluggedIn);
+        updateEnrollmentAvailability(thing);
         thing->setStateValue("charging", connection->chargingState() == PceWallbox::ChargingStateC2);
 
         if (pluggedIn && !wasPluggedIn) {
@@ -1075,20 +1196,6 @@ void IntegrationPluginPcElectric::setupConnection(ThingSetupInfo *info)
             }
         }
 
-        if (isRfidThingClass(thing->thingClassId())) {
-            switch (connection->rfidOperatingMode()) {
-            case EV11ModbusTcpConnection::RfidOperatingModeDisabled:
-                thing->setSettingValue("rfidOperatingMode", "0 | Disabled");
-                break;
-            case EV11ModbusTcpConnection::RfidOperatingModeRemote:
-                thing->setSettingValue("rfidOperatingMode", "1 | Remote");
-                break;
-            case EV11ModbusTcpConnection::RfidOperatingModeLocal:
-                thing->setSettingValue("rfidOperatingMode", "2 | Local");
-                break;
-            }
-        }
-
         if (m_initialUpdate.value(thing)) {
             m_initialUpdate[thing] = false;
 
@@ -1142,7 +1249,19 @@ void IntegrationPluginPcElectric::setupConnection(ThingSetupInfo *info)
         }
     });
 
-    connect(thing, &Thing::settingChanged, connection, [thing, connection](const ParamTypeId &paramTypeId, const QVariant &value) {
+    connect(thing, &Thing::settingChanged, connection, [this, thing, connection](const ParamTypeId &paramTypeId, const QVariant &value) {
+        if (paramTypeId == ev11RfidSettingsRfidOperatingModeParamTypeId
+                || paramTypeId == ev11RfidNoMeterSettingsRfidOperatingModeParamTypeId) {
+            if (m_accessModeSettingUpdates.contains(thing))
+                return;
+            EV11ModbusTcpConnection::RfidOperatingMode mode;
+            if (!rfidOperatingModeFromSettingValue(value.toString(), &mode)) {
+                publishAccessMode(thing, thing->stateValue("accessMode").toString());
+                return;
+            }
+            requestAccessMode(thing, accessModeFromOperatingMode(mode));
+            return;
+        }
         if (!connection->operational()) {
             qCWarning(dcPcElectric()) << "Ignoring setting change while the wallbox connection is not operational.";
             return;
@@ -1233,29 +1352,6 @@ void IntegrationPluginPcElectric::setupConnection(ThingSetupInfo *info)
 
                 qCDebug(dcPcElectric()) << "Successfully set force charging resume to" << registerValue;
                 //thing->setSettingValue("forceChargingResume", registerValue == 1 ? true : false);
-            });
-        } else if (paramTypeId == ev11RfidSettingsRfidOperatingModeParamTypeId
-                   || paramTypeId == ev11RfidNoMeterSettingsRfidOperatingModeParamTypeId) {
-            QString mode = value.toString();
-            qCInfo(dcPcElectric()) << "RFID operating mode setting requested for"
-                                   << thing->name() << "with value" << mode;
-
-            EV11ModbusTcpConnection::RfidOperatingMode modeValue;
-            if (!rfidOperatingModeFromSettingValue(mode, &modeValue)) {
-                qCWarning(dcPcElectric()) << "Unknown RFID operating mode value" << mode;
-                return;
-            }
-
-            QueuedModbusReply *reply = connection->setRfidOperatingModeAsync(modeValue);
-            connect(reply, &QueuedModbusReply::finished, thing, [reply, modeValue, thing]() {
-                if (reply->error() != QModbusDevice::NoError) {
-                    qCWarning(dcPcElectric()) << "Could not set RFID operating mode to" << modeValue << reply->errorString();
-                    return;
-                }
-
-                qCDebug(dcPcElectric()) << "Successfully set RFID operating mode to" << modeValue;
-                qCInfo(dcPcElectric()) << "RFID operating mode setting succeeded for"
-                                       << thing->name() << "with value" << modeValue;
             });
         }
     });

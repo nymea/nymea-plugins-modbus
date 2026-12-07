@@ -425,6 +425,7 @@
                         {
                             "id": "208df7ea-8930-4e8d-b198-ef75689bfe2d",
                             "name": "rfidOperatingMode",
+                            "stateTypeId": "ea52fc00-117c-443d-b422-90f5c366f70f",
                             "displayName": "RFID operating mode",
                             "type": "QString",
                             "defaultValue": "1 | Remote",
@@ -436,6 +437,37 @@
                         }
                     ],
                     "stateTypes": [
+                        {
+                            "id": "ea52fc00-117c-443d-b422-90f5c366f70f",
+                            "name": "accessMode",
+                            "displayName": "Charging access",
+                            "type": "QString",
+                            "defaultValue": "rfid",
+                            "possibleValues": [
+                                {
+                                    "value": "free",
+                                    "displayName": "Free charging"
+                                },
+                                {
+                                    "value": "rfid",
+                                    "displayName": "RFID or app"
+                                },
+                                {
+                                    "value": "internal",
+                                    "displayName": "Charger-managed RFID"
+                                }
+                            ],
+                            "writable": true,
+                            "displayNameAction": "Set charging access"
+                        },
+                        {
+                            "id": "dfa2ca84-448b-4ed7-803d-20d444891b68",
+                            "name": "rfidEnrollmentAvailable",
+                            "displayName": "RFID enrollment available",
+                            "type": "bool",
+                            "cached": false,
+                            "defaultValue": false
+                        },
                         {
                             "id": "87e7d296-d59f-58a5-8870-85db8993ecfe",
                             "name": "connected",
@@ -1022,6 +1054,7 @@
                         {
                             "id": "3b69594f-cad8-4942-8746-03e01103eaed",
                             "name": "rfidOperatingMode",
+                            "stateTypeId": "b49178a8-3c24-42a4-9cba-99bfaee2873e",
                             "displayName": "RFID operating mode",
                             "type": "QString",
                             "defaultValue": "1 | Remote",
@@ -1029,6 +1062,37 @@
                         }
                     ],
                     "stateTypes": [
+                        {
+                            "id": "b49178a8-3c24-42a4-9cba-99bfaee2873e",
+                            "name": "accessMode",
+                            "displayName": "Charging access",
+                            "type": "QString",
+                            "defaultValue": "rfid",
+                            "possibleValues": [
+                                {
+                                    "value": "free",
+                                    "displayName": "Free charging"
+                                },
+                                {
+                                    "value": "rfid",
+                                    "displayName": "RFID or app"
+                                },
+                                {
+                                    "value": "internal",
+                                    "displayName": "Charger-managed RFID"
+                                }
+                            ],
+                            "writable": true,
+                            "displayNameAction": "Set charging access"
+                        },
+                        {
+                            "id": "2ac44ab5-fbe0-430b-a778-b18aaffc7005",
+                            "name": "rfidEnrollmentAvailable",
+                            "displayName": "RFID enrollment available",
+                            "type": "bool",
+                            "cached": false,
+                            "defaultValue": false
+                        },
                         {
                             "id": "a8f0810d-44fb-4f5c-becc-33bcd1417288",
                             "name": "connected",
