@@ -91,6 +91,12 @@ private:
 
     ZeroConfServiceBrowser *m_modbusServiceBrowser = nullptr;
     QSet<PceWallbox *> m_tlsUpgradesInProgress;
+    QSet<Thing *> m_accessModeSettingUpdates;
+    QSet<Thing *> m_accessModeChangesInProgress;
+
+    void requestAccessMode(Thing *thing, const QString &mode, ThingActionInfo *info = nullptr);
+    void publishAccessMode(Thing *thing, const QString &mode);
+    void updateEnrollmentAvailability(Thing *thing);
 
     void setupConnection(ThingSetupInfo *info);
     bool isStaticThing(Thing *thing) const;

@@ -204,6 +204,73 @@ class TestPceWallbox : public QObject
     }
 
 private slots:
+    void rfidNoMeterThingClassContract()
+    {
+        const QString fileName = QFINDTESTDATA("../../../pcelectric/integrationpluginpcelectric.json");
+        QVERIFY2(!fileName.isEmpty(), "Could not locate integrationpluginpcelectric.json");
+        QFile file(fileName);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
+
+        QJsonObject thingClass;
+        const QJsonArray vendors = root.value("vendors").toArray();
+        for (const QJsonValue &vendorValue : vendors) {
+            for (const QJsonValue &thingClassValue : vendorValue.toObject().value("thingClasses").toArray()) {
+                const QJsonObject candidate = thingClassValue.toObject();
+                if (candidate.value("name").toString() == QStringLiteral("ev11RfidNoMeter")) {
+                    thingClass = candidate;
+                    break;
+                }
+            }
+        }
+        QVERIFY(!thingClass.isEmpty());
+        QCOMPARE(thingClass.value("displayName").toString(), QStringLiteral("PCE EV11.3 RFID (no meter)"));
+
+        const auto stringValues = [](const QJsonArray &array) {
+            QStringList values;
+            for (const QJsonValue &value : array)
+                values.append(value.toString());
+            return values;
+        };
+        const auto objectNames = [](const QJsonArray &array) {
+            QStringList names;
+            for (const QJsonValue &value : array)
+                names.append(value.toObject().value("name").toString());
+            return names;
+        };
+
+        const QStringList createMethods = stringValues(thingClass.value("createMethods").toArray());
+        QVERIFY(createMethods.contains("discovery"));
+        QVERIFY(createMethods.contains("user"));
+
+        const QStringList interfaces = stringValues(thingClass.value("interfaces").toArray());
+        QVERIFY(interfaces.contains("evchargerac"));
+        QVERIFY(interfaces.contains("connectable"));
+        QVERIFY(interfaces.contains("networkdevice"));
+        QVERIFY(interfaces.contains("rfid"));
+        QVERIFY(!interfaces.contains("smartmeterconsumer"));
+
+        const QStringList settings = objectNames(thingClass.value("settingsTypes").toArray());
+        QVERIFY(settings.contains("rfidOperatingMode"));
+
+        const QStringList states = objectNames(thingClass.value("stateTypes").toArray());
+        QVERIFY(states.contains("authorizedUsername"));
+        QVERIFY(states.contains("authorizedDisplayName"));
+        QVERIFY(states.contains("authorizedTagHash"));
+        QVERIFY(states.contains("rfidEnrollmentActive"));
+        QVERIFY(!states.contains("currentPower"));
+        QVERIFY(!states.contains("sessionEnergy"));
+        QVERIFY(!states.contains("totalEnergyConsumed"));
+
+        const QStringList actions = objectNames(thingClass.value("actionTypes").toArray());
+        QVERIFY(actions.contains("refreshClientCertificate"));
+        QVERIFY(actions.contains("tagAccepted"));
+        QVERIFY(actions.contains("tagRejected"));
+
+        const QStringList events = objectNames(thingClass.value("eventTypes").toArray());
+        QVERIFY(events.contains("tagDetected"));
+    }
+
     void loggingStateClassification()
     {
         QVERIFY(PcElectricLogging::isInstantaneousEnergyState("currentPower"));
@@ -501,6 +568,8 @@ private slots:
     void rfidEnrollmentActivationRequiresLearnFeedback()
     {
         DelayedModbusServer server(10);
+        server.setReadValue(100, 1);
+        server.setReadValue(209, 1);
         QVERIFY(server.listen(QHostAddress::LocalHost));
 
         RfidTestWallbox wallbox(QHostAddress::LocalHost, server.serverPort(), 1);
@@ -509,6 +578,7 @@ private slots:
         QSignalSpy finishedSpy(&wallbox, &PceWallbox::rfidEnrollmentChangeFinished);
         QVERIFY(wallbox.connectDevice());
         QTRY_VERIFY_WITH_TIMEOUT(wallbox.operational(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(wallbox.rfidEnrollmentAvailable(), 5000);
 
         server.failNextWrite(210);
         QVERIFY(wallbox.setRfidEnrollmentActive(true));
@@ -534,9 +604,56 @@ private slots:
         wallbox.disconnectDevice();
     }
 
+    void rfidEnrollmentRequiresConfirmedRemoteMode()
+    {
+        DelayedModbusServer server(10);
+        server.setReadValue(100, 1);
+        server.setReadValue(209, 0);
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+
+        RfidTestWallbox wallbox(QHostAddress::LocalHost, server.serverPort(), 1);
+        wallbox.setRfidEnabled(true);
+        QVERIFY(wallbox.connectDevice());
+        QTRY_VERIFY_WITH_TIMEOUT(wallbox.operational(), 5000);
+        QVERIFY(!wallbox.rfidEnrollmentAvailable());
+        QVERIFY(!wallbox.setRfidEnrollmentActive(true));
+        QVERIFY(!wallbox.rfidEnrollmentActive());
+
+        QSignalSpy modeSpy(&wallbox, &PceWallbox::rfidOperatingModeChangeFinished);
+        QVERIFY(wallbox.changeRfidOperatingMode(PceWallbox::RfidOperatingModeRemote));
+        QTRY_COMPARE_WITH_TIMEOUT(modeSpy.size(), 1, 3000);
+        QCOMPARE(modeSpy.first().at(1).toBool(), true);
+        QVERIFY(wallbox.rfidEnrollmentAvailable());
+        wallbox.disconnectDevice();
+    }
+
+    void failedRfidModeWriteRestoresRemoteMode()
+    {
+        DelayedModbusServer server(10);
+        server.setReadValue(100, 1);
+        server.setReadValue(209, 1);
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+
+        RfidTestWallbox wallbox(QHostAddress::LocalHost, server.serverPort(), 1);
+        wallbox.setRfidEnabled(true);
+        QVERIFY(wallbox.connectDevice());
+        QTRY_VERIFY_WITH_TIMEOUT(wallbox.rfidEnrollmentAvailable(), 5000);
+
+        QSignalSpy modeSpy(&wallbox, &PceWallbox::rfidOperatingModeChangeFinished);
+        server.failNextWrite(209);
+        QVERIFY(wallbox.changeRfidOperatingMode(PceWallbox::RfidOperatingModeDisabled));
+        QTRY_COMPARE_WITH_TIMEOUT(modeSpy.size(), 1, 3000);
+        QCOMPARE(modeSpy.first().at(1).toBool(), false);
+        QCOMPARE(wallbox.rfidOperatingMode(), PceWallbox::RfidOperatingModeRemote);
+        QVERIFY(wallbox.rfidEnrollmentAvailable());
+        wallbox.disconnectDevice();
+    }
+
     void rfidEnrollmentCancellationClearsPendingScan()
     {
         DelayedModbusServer server(10);
+        server.setReadValue(100, 1);
+        server.setReadValue(209, 1);
         QVERIFY(server.listen(QHostAddress::LocalHost));
 
         RfidTestWallbox wallbox(QHostAddress::LocalHost, server.serverPort(), 1);
@@ -572,6 +689,8 @@ private slots:
     void rfidEnrollmentArmingRaceNeverUsesSessionRegister()
     {
         DelayedModbusServer server(200);
+        server.setReadValue(100, 1);
+        server.setReadValue(209, 1);
         QVERIFY(server.listen(QHostAddress::LocalHost));
 
         RfidTestWallbox wallbox(QHostAddress::LocalHost, server.serverPort(), 1);
@@ -600,6 +719,8 @@ private slots:
     void rfidEnrollmentDisarmingRaceNeverUsesSessionRegister()
     {
         DelayedModbusServer server(10);
+        server.setReadValue(100, 1);
+        server.setReadValue(209, 1);
         QVERIFY(server.listen(QHostAddress::LocalHost));
 
         RfidTestWallbox wallbox(QHostAddress::LocalHost, server.serverPort(), 1);
@@ -639,6 +760,8 @@ private slots:
         QFETCH(bool, approved);
 
         DelayedModbusServer server(10);
+        server.setReadValue(100, 1);
+        server.setReadValue(209, 1);
         QVERIFY(server.listen(QHostAddress::LocalHost));
 
         RfidTestWallbox wallbox(QHostAddress::LocalHost, server.serverPort(), 1);
@@ -678,6 +801,8 @@ private slots:
     void disconnectResetsRfidEnrollment()
     {
         DelayedModbusServer server(10);
+        server.setReadValue(100, 1);
+        server.setReadValue(209, 1);
         QVERIFY(server.listen(QHostAddress::LocalHost));
 
         RfidTestWallbox wallbox(QHostAddress::LocalHost, server.serverPort(), 1);
@@ -686,6 +811,7 @@ private slots:
         QSignalSpy finishedSpy(&wallbox, &PceWallbox::rfidEnrollmentChangeFinished);
         QVERIFY(wallbox.connectDevice());
         QTRY_VERIFY_WITH_TIMEOUT(wallbox.operational(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(wallbox.rfidEnrollmentAvailable(), 5000);
         QVERIFY(wallbox.setRfidEnrollmentActive(true));
         QTRY_COMPARE_WITH_TIMEOUT(finishedSpy.size(), 1, 3000);
         QVERIFY(wallbox.rfidEnrollmentActive());

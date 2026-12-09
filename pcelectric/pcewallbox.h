@@ -59,11 +59,13 @@ public:
     void setRfidEnabled(bool enabled);
     bool rfidEnabled() const;
     bool initializeRfidOperatingMode(RfidOperatingMode mode);
+    bool changeRfidOperatingMode(RfidOperatingMode mode);
     bool hasPendingRfidTag() const;
     bool hasRfidAuthorization() const;
     bool canSubmitRfidDecision(bool approved) const;
     bool submitRfidDecision(bool approved);
     bool rfidEnrollmentActive() const;
+    bool rfidEnrollmentAvailable() const;
     bool setRfidEnrollmentActive(bool active);
 
     QueuedModbusReply *setRfidOperatingModeAsync(RfidOperatingMode mode);
@@ -90,6 +92,7 @@ public:
 
 signals:
     void rfidInitializationFinished(bool success);
+    void rfidOperatingModeChangeFinished(RfidOperatingMode mode, bool success);
     void rfidTagDetected(const QString &code);
     void rfidDecisionFinished(bool success);
     void rfidEnrollmentActiveChanged(bool active);
@@ -123,6 +126,7 @@ private:
     bool m_rfidEnabled = false;
     bool m_rfidInitializing = false;
     bool m_rfidModeConfirmed = false;
+    RfidOperatingMode m_expectedRfidMode = RfidOperatingModeRemote;
     bool m_rfidDecisionInProgress = false;
     bool m_rfidEnrollmentActive = false;
     bool m_rfidEnrollmentArming = false;

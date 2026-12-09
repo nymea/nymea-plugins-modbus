@@ -23,6 +23,8 @@
 * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
 #include "pcewallbox.h"
+
+#include <memory>
 #include "extern-plugininfo.h"
 
 #include <modbusdatautils.h>
@@ -131,6 +133,7 @@ bool PceWallbox::initializeRfidOperatingMode(RfidOperatingMode mode)
                            << "slave" << m_slaveId << "to" << mode;
     m_rfidInitializing = true;
     m_rfidModeConfirmed = false;
+    m_expectedRfidMode = mode;
     QueuedModbusReply *modeReply = new QueuedModbusReply(
         QueuedModbusReply::RequestTypeWrite,
         setRfidOperatingModeDataUnit(mode), this);
@@ -174,6 +177,49 @@ bool PceWallbox::initializeRfidOperatingMode(RfidOperatingMode mode)
         enqueueRequest(readReply);
     });
     enqueueRequest(modeReply);
+    return true;
+}
+
+bool PceWallbox::changeRfidOperatingMode(RfidOperatingMode mode)
+{
+    if (!operational() || !reachable() || !rfidTransportAvailable() || m_rfidInitializing
+            || isVehiclePluggedIn())
+        return false;
+
+    // Invalidate scans, enrollment and asynchronous RFID callbacks before changing
+    // who owns authorization. A failed readback leaves the mode unconfirmed.
+    const RfidOperatingMode previousMode = m_expectedRfidMode;
+    resetRfidState();
+    const auto completion = std::make_shared<QMetaObject::Connection>();
+    *completion = connect(this, &PceWallbox::rfidInitializationFinished, this,
+                          [this, completion, mode, previousMode](bool success) {
+        disconnect(*completion);
+        if (success) {
+            emit rfidOperatingModeChangeFinished(mode, true);
+            return;
+        }
+
+        // A failed write or readback leaves the actual hardware mode uncertain.
+        // Reconfirm the last accepted mode before reporting the failed change so
+        // RFID scans can resume when the charger is still reachable.
+        m_expectedRfidMode = previousMode;
+        const auto recovery = std::make_shared<QMetaObject::Connection>();
+        *recovery = connect(this, &PceWallbox::rfidInitializationFinished, this,
+                            [this, recovery, mode](bool recovered) {
+            disconnect(*recovery);
+            if (!recovered)
+                qCWarning(dcPcElectric()) << "Could not restore the previous RFID operating mode";
+            emit rfidOperatingModeChangeFinished(mode, false);
+        });
+        if (!initializeRfidOperatingMode(previousMode)) {
+            disconnect(*recovery);
+            emit rfidOperatingModeChangeFinished(mode, false);
+        }
+    });
+    if (!initializeRfidOperatingMode(mode)) {
+        disconnect(*completion);
+        return false;
+    }
     return true;
 }
 
@@ -358,6 +404,14 @@ bool PceWallbox::rfidEnrollmentActive() const
     return m_rfidEnrollmentActive;
 }
 
+bool PceWallbox::rfidEnrollmentAvailable() const
+{
+    return operational() && reachable() && rfidTransportAvailable() && m_rfidModeConfirmed
+            && rfidOperatingMode() == RfidOperatingModeRemote
+            && (chargingState() == ChargingStateA1 || chargingState() == ChargingStateA2)
+            && !m_rfidInitializing;
+}
+
 bool PceWallbox::setRfidEnrollmentActive(bool active)
 {
     qCInfo(dcPcElectric()) << (active ? "Starting" : "Stopping")
@@ -370,6 +424,11 @@ bool PceWallbox::setRfidEnrollmentActive(bool active)
                                   << m_modbusTcpMaster->hostAddress().toString()
                                   << "slave" << m_slaveId
                                   << "because another RFID operation is in progress";
+        return false;
+    }
+
+    if (active && !rfidEnrollmentAvailable()) {
+        qCWarning(dcPcElectric()) << "RFID enrollment rejected because remote authorization is unavailable";
         return false;
     }
 
@@ -915,7 +974,7 @@ void PceWallbox::readRfidOperatingModeOnce(bool updateRequest)
         const QVector<quint16> values = reply->reply()->result().values();
         if (values.size() == 1 && values.first() <= RfidOperatingModeLocal) {
             processRfidOperatingModeRegisterValues(values);
-            m_rfidModeConfirmed = true;
+            m_rfidModeConfirmed = rfidOperatingMode() == m_expectedRfidMode;
         } else {
             m_rfidModeConfirmed = false;
         }
