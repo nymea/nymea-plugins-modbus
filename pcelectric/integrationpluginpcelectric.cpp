@@ -100,9 +100,121 @@ bool rfidOperatingModeFromSettingValue(const QString &value, EV11ModbusTcpConnec
     }
     return true;
 }
+
+QString accessModeFromOperatingMode(EV11ModbusTcpConnection::RfidOperatingMode mode)
+{
+    switch (mode) {
+    case EV11ModbusTcpConnection::RfidOperatingModeDisabled: return QStringLiteral("free");
+    case EV11ModbusTcpConnection::RfidOperatingModeRemote: return QStringLiteral("rfid");
+    case EV11ModbusTcpConnection::RfidOperatingModeLocal: return QStringLiteral("internal");
+    }
+    return QString();
+}
+
+bool operatingModeFromAccessMode(const QString &value, EV11ModbusTcpConnection::RfidOperatingMode *mode)
+{
+    if (value == QStringLiteral("free"))
+        *mode = EV11ModbusTcpConnection::RfidOperatingModeDisabled;
+    else if (value == QStringLiteral("rfid"))
+        *mode = EV11ModbusTcpConnection::RfidOperatingModeRemote;
+    else if (value == QStringLiteral("internal"))
+        *mode = EV11ModbusTcpConnection::RfidOperatingModeLocal;
+    else
+        return false;
+    return true;
+}
+
+QString settingValueFromAccessMode(const QString &mode)
+{
+    if (mode == QStringLiteral("free")) return QStringLiteral("0 | Disabled");
+    if (mode == QStringLiteral("rfid")) return QStringLiteral("1 | Remote");
+    if (mode == QStringLiteral("internal")) return QStringLiteral("2 | Local");
+    return QString();
+}
+
+bool isRfidThingClass(const ThingClassId &thingClassId)
+{
+    return thingClassId == ev11RfidThingClassId
+        || thingClassId == ev11RfidNoMeterThingClassId;
+}
+
+bool isMeterThingClass(const ThingClassId &thingClassId)
+{
+    return thingClassId == ev11ThingClassId
+        || thingClassId == ev11RfidThingClassId;
+}
 }
 
 IntegrationPluginPcElectric::IntegrationPluginPcElectric() {}
+
+void IntegrationPluginPcElectric::publishAccessMode(Thing *thing, const QString &mode)
+{
+    thing->setStateValue("accessMode", mode);
+    m_accessModeSettingUpdates.insert(thing);
+    thing->setSettingValue("rfidOperatingMode", settingValueFromAccessMode(mode));
+    m_accessModeSettingUpdates.remove(thing);
+    updateEnrollmentAvailability(thing);
+}
+
+void IntegrationPluginPcElectric::updateEnrollmentAvailability(Thing *thing)
+{
+    if (!isRfidThingClass(thing->thingClassId()))
+        return;
+    PceWallbox *connection = m_connections.value(thing);
+    thing->setStateValue("rfidEnrollmentAvailable", connection && connection->rfidEnrollmentAvailable()
+                         && !m_accessModeChangesInProgress.contains(thing)
+                         && thing->stateValue("accessMode").toString() == QStringLiteral("rfid"));
+}
+
+void IntegrationPluginPcElectric::requestAccessMode(Thing *thing, const QString &mode, ThingActionInfo *info)
+{
+    EV11ModbusTcpConnection::RfidOperatingMode hardwareMode;
+    PceWallbox *connection = m_connections.value(thing);
+    const QString acceptedMode = thing->stateValue("accessMode").toString();
+    const auto fail = [this, thing, acceptedMode, info](Thing::ThingError error) {
+        publishAccessMode(thing, acceptedMode);
+        if (info)
+            info->finish(error);
+    };
+    if (!operatingModeFromAccessMode(mode, &hardwareMode)) {
+        fail(Thing::ThingErrorInvalidParameter);
+        return;
+    }
+    if (mode == acceptedMode) {
+        publishAccessMode(thing, acceptedMode);
+        if (info)
+            info->finish(Thing::ThingErrorNoError);
+        return;
+    }
+    if (!connection || !connection->operational() || !connection->reachable()
+            || m_accessModeChangesInProgress.contains(thing)
+            || (connection->chargingState() != PceWallbox::ChargingStateA1
+                && connection->chargingState() != PceWallbox::ChargingStateA2)) {
+        fail(Thing::ThingErrorHardwareNotAvailable);
+        return;
+    }
+
+    m_accessModeChangesInProgress.insert(thing);
+    updateEnrollmentAvailability(thing);
+    QPointer<ThingActionInfo> guardedInfo(info);
+    const auto completion = std::make_shared<QMetaObject::Connection>();
+    *completion = connect(connection, &PceWallbox::rfidOperatingModeChangeFinished, thing,
+                          [this, thing, connection, mode, acceptedMode, guardedInfo, completion]
+                          (EV11ModbusTcpConnection::RfidOperatingMode, bool success) {
+        disconnect(*completion);
+        if (m_connections.value(thing) != connection)
+            return;
+        m_accessModeChangesInProgress.remove(thing);
+        publishAccessMode(thing, success ? mode : acceptedMode);
+        if (guardedInfo)
+            guardedInfo->finish(success ? Thing::ThingErrorNoError : Thing::ThingErrorHardwareFailure);
+    });
+    if (!connection->changeRfidOperatingMode(hardwareMode)) {
+        disconnect(*completion);
+        m_accessModeChangesInProgress.remove(thing);
+        fail(Thing::ThingErrorHardwareNotAvailable);
+    }
+}
 
 void IntegrationPluginPcElectric::init()
 {
@@ -111,18 +223,22 @@ void IntegrationPluginPcElectric::init()
     m_addressParamTypes[ev11ThingClassId] = ev11ThingAddressParamTypeId;
     m_addressParamTypes[ev11RfidThingClassId] = ev11RfidThingAddressParamTypeId;
     m_addressParamTypes[ev11NoMeterThingClassId] = ev11NoMeterThingAddressParamTypeId;
+    m_addressParamTypes[ev11RfidNoMeterThingClassId] = ev11RfidNoMeterThingAddressParamTypeId;
 
     m_hostNameParamTypes[ev11ThingClassId] = ev11ThingHostNameParamTypeId;
     m_hostNameParamTypes[ev11RfidThingClassId] = ev11RfidThingHostNameParamTypeId;
     m_hostNameParamTypes[ev11NoMeterThingClassId] = ev11NoMeterThingHostNameParamTypeId;
+    m_hostNameParamTypes[ev11RfidNoMeterThingClassId] = ev11RfidNoMeterThingHostNameParamTypeId;
 
     m_macParamTypes[ev11ThingClassId] = ev11ThingMacAddressParamTypeId;
     m_macParamTypes[ev11RfidThingClassId] = ev11RfidThingMacAddressParamTypeId;
     m_macParamTypes[ev11NoMeterThingClassId] = ev11NoMeterThingMacAddressParamTypeId;
+    m_macParamTypes[ev11RfidNoMeterThingClassId] = ev11RfidNoMeterThingMacAddressParamTypeId;
 
     m_serialNumberParamTypes[ev11ThingClassId] = ev11ThingSerialNumberParamTypeId;
     m_serialNumberParamTypes[ev11RfidThingClassId] = ev11RfidThingSerialNumberParamTypeId;
     m_serialNumberParamTypes[ev11NoMeterThingClassId] = ev11NoMeterThingSerialNumberParamTypeId;
+    m_serialNumberParamTypes[ev11RfidNoMeterThingClassId] = ev11RfidNoMeterThingSerialNumberParamTypeId;
 
     m_modbusServiceBrowser = hardwareManager()->zeroConfController()->createServiceBrowser("_modbus._tcp");
     connect(m_modbusServiceBrowser, &ZeroConfServiceBrowser::serviceEntryAdded, this, &IntegrationPluginPcElectric::handleZeroConfServiceAdded);
@@ -244,6 +360,7 @@ void IntegrationPluginPcElectric::setupThing(ThingSetupInfo *info)
 
     if (m_connections.contains(thing)) {
         qCInfo(dcPcElectric()) << "Reconfiguring existing thing" << thing->name();
+        m_accessModeChangesInProgress.remove(thing);
         PceWallbox *oldConnection = m_connections.take(thing);
         oldConnection->disconnectDevice();
         oldConnection->deleteLater();
@@ -341,6 +458,8 @@ void IntegrationPluginPcElectric::postSetupThing(Thing *thing)
 void IntegrationPluginPcElectric::thingRemoved(Thing *thing)
 {
     qCInfo(dcPcElectric()) << "Thing removed" << thing->name();
+    m_accessModeSettingUpdates.remove(thing);
+    m_accessModeChangesInProgress.remove(thing);
 
     if (m_connections.contains(thing)) {
         PceWallbox *connection = m_connections.take(thing);
@@ -375,25 +494,35 @@ void IntegrationPluginPcElectric::executeAction(ThingActionInfo *info)
     QString actionName = QStringLiteral("unknown");
     if (actionTypeId == ev11RefreshClientCertificateActionTypeId
             || actionTypeId == ev11RfidRefreshClientCertificateActionTypeId
-            || actionTypeId == ev11NoMeterRefreshClientCertificateActionTypeId) {
+            || actionTypeId == ev11NoMeterRefreshClientCertificateActionTypeId
+            || actionTypeId == ev11RfidNoMeterRefreshClientCertificateActionTypeId) {
         actionName = QStringLiteral("refresh client certificate");
-    } else if (actionTypeId == ev11RfidRfidEnrollmentActiveActionTypeId) {
+    } else if (actionTypeId == ev11RfidRfidEnrollmentActiveActionTypeId
+               || actionTypeId == ev11RfidNoMeterRfidEnrollmentActiveActionTypeId) {
         actionName = QStringLiteral("set RFID enrollment");
-    } else if (actionTypeId == ev11RfidTagAcceptedActionTypeId) {
+    } else if (actionTypeId == ev11RfidAccessModeActionTypeId
+               || actionTypeId == ev11RfidNoMeterAccessModeActionTypeId) {
+        actionName = QStringLiteral("set charging access");
+    } else if (actionTypeId == ev11RfidTagAcceptedActionTypeId
+               || actionTypeId == ev11RfidNoMeterTagAcceptedActionTypeId) {
         actionName = QStringLiteral("accept RFID tag");
-    } else if (actionTypeId == ev11RfidTagRejectedActionTypeId) {
+    } else if (actionTypeId == ev11RfidTagRejectedActionTypeId
+               || actionTypeId == ev11RfidNoMeterTagRejectedActionTypeId) {
         actionName = QStringLiteral("deny RFID tag");
     } else if (actionTypeId == ev11PowerActionTypeId
                || actionTypeId == ev11RfidPowerActionTypeId
-               || actionTypeId == ev11NoMeterPowerActionTypeId) {
+               || actionTypeId == ev11NoMeterPowerActionTypeId
+               || actionTypeId == ev11RfidNoMeterPowerActionTypeId) {
         actionName = QStringLiteral("set charging enabled");
     } else if (actionTypeId == ev11MaxChargingCurrentActionTypeId
                || actionTypeId == ev11RfidMaxChargingCurrentActionTypeId
-               || actionTypeId == ev11NoMeterMaxChargingCurrentActionTypeId) {
+               || actionTypeId == ev11NoMeterMaxChargingCurrentActionTypeId
+               || actionTypeId == ev11RfidNoMeterMaxChargingCurrentActionTypeId) {
         actionName = QStringLiteral("set maximum charging current");
     } else if (actionTypeId == ev11DesiredPhaseCountActionTypeId
                || actionTypeId == ev11RfidDesiredPhaseCountActionTypeId
-               || actionTypeId == ev11NoMeterDesiredPhaseCountActionTypeId) {
+               || actionTypeId == ev11NoMeterDesiredPhaseCountActionTypeId
+               || actionTypeId == ev11RfidNoMeterDesiredPhaseCountActionTypeId) {
         actionName = QStringLiteral("set desired phase count");
     }
     const char *trigger = info->action().triggeredBy() == Action::TriggeredByUser
@@ -404,7 +533,8 @@ void IntegrationPluginPcElectric::executeAction(ThingActionInfo *info)
 
     if (actionTypeId == ev11RefreshClientCertificateActionTypeId
         || actionTypeId == ev11RfidRefreshClientCertificateActionTypeId
-        || actionTypeId == ev11NoMeterRefreshClientCertificateActionTypeId) {
+        || actionTypeId == ev11NoMeterRefreshClientCertificateActionTypeId
+        || actionTypeId == ev11RfidNoMeterRefreshClientCertificateActionTypeId) {
         QPointer<ThingActionInfo> guardedInfo(info);
         const QString thingName = thing->name();
         ensureClientIdentityAsync([this, guardedInfo, thingName](bool success, const QString &errorString) {
@@ -445,10 +575,24 @@ void IntegrationPluginPcElectric::executeAction(ThingActionInfo *info)
     }
 
     PceWallbox *connection = m_connections.value(thing);
-    if (info->action().actionTypeId() == ev11RfidRfidEnrollmentActiveActionTypeId) {
-        const bool active = info->action()
-                .paramValue(ev11RfidRfidEnrollmentActiveActionRfidEnrollmentActiveParamTypeId)
-                .toBool();
+    if (actionTypeId == ev11RfidAccessModeActionTypeId
+        || actionTypeId == ev11RfidNoMeterAccessModeActionTypeId) {
+        const ParamTypeId modeParamTypeId = actionTypeId == ev11RfidAccessModeActionTypeId
+                ? ev11RfidAccessModeActionAccessModeParamTypeId
+                : ev11RfidNoMeterAccessModeActionAccessModeParamTypeId;
+        requestAccessMode(thing, info->action().paramValue(modeParamTypeId).toString(), info);
+        return;
+    }
+    if (actionTypeId == ev11RfidRfidEnrollmentActiveActionTypeId
+        || actionTypeId == ev11RfidNoMeterRfidEnrollmentActiveActionTypeId) {
+        const ParamTypeId enrollmentParamTypeId = actionTypeId == ev11RfidRfidEnrollmentActiveActionTypeId
+                ? ev11RfidRfidEnrollmentActiveActionRfidEnrollmentActiveParamTypeId
+                : ev11RfidNoMeterRfidEnrollmentActiveActionRfidEnrollmentActiveParamTypeId;
+        const bool active = info->action().paramValue(enrollmentParamTypeId).toBool();
+        if (active && !thing->stateValue("rfidEnrollmentAvailable").toBool()) {
+            info->finish(Thing::ThingErrorHardwareNotAvailable);
+            return;
+        }
         if (!connection) {
             if (!active)
                 thing->setStateValue("rfidEnrollmentActive", false);
@@ -496,11 +640,14 @@ void IntegrationPluginPcElectric::executeAction(ThingActionInfo *info)
         return;
     }
 
-    if (info->action().actionTypeId() == ev11RfidTagAcceptedActionTypeId
-        || info->action().actionTypeId() == ev11RfidTagRejectedActionTypeId) {
+    if (actionTypeId == ev11RfidTagAcceptedActionTypeId
+        || actionTypeId == ev11RfidTagRejectedActionTypeId
+        || actionTypeId == ev11RfidNoMeterTagAcceptedActionTypeId
+        || actionTypeId == ev11RfidNoMeterTagRejectedActionTypeId) {
         // The externally defined tagRejected action is the RFID manager's tagDenied
         // operation. It can deny a pending scan or time out a held authorization.
-        const bool approved = info->action().actionTypeId() == ev11RfidTagAcceptedActionTypeId;
+        const bool approved = actionTypeId == ev11RfidTagAcceptedActionTypeId
+                || actionTypeId == ev11RfidNoMeterTagAcceptedActionTypeId;
         if (!connection->canSubmitRfidDecision(approved)) {
             qCWarning(dcPcElectric()) << "Action RFID tag"
                                       << (approved ? "acceptance" : "denial")
@@ -535,14 +682,17 @@ void IntegrationPluginPcElectric::executeAction(ThingActionInfo *info)
         return;
     }
 
-    if (info->action().actionTypeId() == ev11PowerActionTypeId || info->action().actionTypeId() == ev11RfidPowerActionTypeId || info->action().actionTypeId() == ev11NoMeterPowerActionTypeId) {
+    if (actionTypeId == ev11PowerActionTypeId || actionTypeId == ev11RfidPowerActionTypeId
+        || actionTypeId == ev11NoMeterPowerActionTypeId || actionTypeId == ev11RfidNoMeterPowerActionTypeId) {
         bool power = false;
-        if (info->action().actionTypeId() == ev11PowerActionTypeId) {
+        if (actionTypeId == ev11PowerActionTypeId) {
             power = info->action().paramValue(ev11PowerActionPowerParamTypeId).toBool();
-        } else if (info->action().actionTypeId() == ev11RfidPowerActionTypeId) {
+        } else if (actionTypeId == ev11RfidPowerActionTypeId) {
             power = info->action().paramValue(ev11RfidPowerActionPowerParamTypeId).toBool();
-        } else if (info->action().actionTypeId() == ev11NoMeterPowerActionTypeId) {
+        } else if (actionTypeId == ev11NoMeterPowerActionTypeId) {
             power = info->action().paramValue(ev11NoMeterPowerActionPowerParamTypeId).toBool();
+        } else if (actionTypeId == ev11RfidNoMeterPowerActionTypeId) {
+            power = info->action().paramValue(ev11RfidNoMeterPowerActionPowerParamTypeId).toBool();
         }
 
         qCDebug(dcPcElectric()) << "Setting charging enabled to" << power;
@@ -568,14 +718,17 @@ void IntegrationPluginPcElectric::executeAction(ThingActionInfo *info)
 
         return;
 
-    } else if (info->action().actionTypeId() == ev11MaxChargingCurrentActionTypeId || info->action().actionTypeId() == ev11RfidMaxChargingCurrentActionTypeId || info->action().actionTypeId() == ev11NoMeterMaxChargingCurrentActionTypeId) {
+    } else if (actionTypeId == ev11MaxChargingCurrentActionTypeId || actionTypeId == ev11RfidMaxChargingCurrentActionTypeId
+               || actionTypeId == ev11NoMeterMaxChargingCurrentActionTypeId || actionTypeId == ev11RfidNoMeterMaxChargingCurrentActionTypeId) {
         double desiredChargingCurrent = 6;
-        if (info->action().actionTypeId() == ev11MaxChargingCurrentActionTypeId) {
+        if (actionTypeId == ev11MaxChargingCurrentActionTypeId) {
             desiredChargingCurrent = info->action().paramValue(ev11MaxChargingCurrentActionMaxChargingCurrentParamTypeId).toDouble();
-        } else if (info->action().actionTypeId() == ev11RfidMaxChargingCurrentActionTypeId) {
+        } else if (actionTypeId == ev11RfidMaxChargingCurrentActionTypeId) {
             desiredChargingCurrent = info->action().paramValue(ev11RfidMaxChargingCurrentActionMaxChargingCurrentParamTypeId).toDouble();
-        } else if (info->action().actionTypeId() == ev11NoMeterMaxChargingCurrentActionTypeId) {
+        } else if (actionTypeId == ev11NoMeterMaxChargingCurrentActionTypeId) {
             desiredChargingCurrent = info->action().paramValue(ev11NoMeterMaxChargingCurrentActionMaxChargingCurrentParamTypeId).toDouble();
+        } else if (actionTypeId == ev11RfidNoMeterMaxChargingCurrentActionTypeId) {
+            desiredChargingCurrent = info->action().paramValue(ev11RfidNoMeterMaxChargingCurrentActionMaxChargingCurrentParamTypeId).toDouble();
         }
 
         qCDebug(dcPcElectric()) << "Setting max charging current to" << desiredChargingCurrent << "A";
@@ -603,16 +756,19 @@ void IntegrationPluginPcElectric::executeAction(ThingActionInfo *info)
 
         return;
 
-    } else if (info->action().actionTypeId() == ev11DesiredPhaseCountActionTypeId || info->action().actionTypeId() == ev11RfidDesiredPhaseCountActionTypeId || info->action().actionTypeId() == ev11NoMeterDesiredPhaseCountActionTypeId) {
+    } else if (actionTypeId == ev11DesiredPhaseCountActionTypeId || actionTypeId == ev11RfidDesiredPhaseCountActionTypeId
+               || actionTypeId == ev11NoMeterDesiredPhaseCountActionTypeId || actionTypeId == ev11RfidNoMeterDesiredPhaseCountActionTypeId) {
         uint desiredPhaseCount = 1;
-        if (info->action().actionTypeId() == ev11DesiredPhaseCountActionTypeId) {
+        if (actionTypeId == ev11DesiredPhaseCountActionTypeId) {
             desiredPhaseCount = info->action().paramValue(ev11DesiredPhaseCountActionDesiredPhaseCountParamTypeId).toUInt();
 
-        } else if (info->action().actionTypeId() == ev11RfidDesiredPhaseCountActionTypeId) {
+        } else if (actionTypeId == ev11RfidDesiredPhaseCountActionTypeId) {
             desiredPhaseCount = info->action().paramValue(ev11RfidDesiredPhaseCountActionDesiredPhaseCountParamTypeId).toUInt();
 
-        } else if (info->action().actionTypeId() == ev11NoMeterDesiredPhaseCountActionTypeId) {
+        } else if (actionTypeId == ev11NoMeterDesiredPhaseCountActionTypeId) {
             desiredPhaseCount = info->action().paramValue(ev11NoMeterDesiredPhaseCountActionDesiredPhaseCountParamTypeId).toUInt();
+        } else if (actionTypeId == ev11RfidNoMeterDesiredPhaseCountActionTypeId) {
+            desiredPhaseCount = info->action().paramValue(ev11RfidNoMeterDesiredPhaseCountActionDesiredPhaseCountParamTypeId).toUInt();
         }
 
         qCDebug(dcPcElectric()) << "Setting desried phase count to" << desiredPhaseCount;
@@ -654,7 +810,7 @@ void IntegrationPluginPcElectric::setupConnection(ThingSetupInfo *info)
 
     PceWallbox *connection = new PceWallbox(address, 502, 1, this);
     connection->setOperationalStartupEnabled(false);
-    connection->setRfidEnabled(thing->thingClassId() == ev11RfidThingClassId);
+    connection->setRfidEnabled(isRfidThingClass(thing->thingClassId()));
     connect(connection, &QObject::destroyed, this, [this, connection]() {
         m_tlsUpgradesInProgress.remove(connection);
     });
@@ -679,7 +835,7 @@ void IntegrationPluginPcElectric::setupConnection(ThingSetupInfo *info)
             thing->setStateValue("connected", false);
 
         // Reset energy related information if not reachable
-        if (!reachable && (thing->thingClassId() == ev11ThingClassId || thing->thingClassId() == ev11RfidThingClassId)) {
+        if (!reachable && isMeterThingClass(thing->thingClassId())) {
             thing->setStateValue("currentPower", 0);
             thing->setStateValue("currentPowerPhaseA", 0);
             thing->setStateValue("currentPowerPhaseB", 0);
@@ -690,9 +846,10 @@ void IntegrationPluginPcElectric::setupConnection(ThingSetupInfo *info)
             thing->setStateValue("currentPhaseA", 0);
             thing->setStateValue("currentPhaseB", 0);
             thing->setStateValue("currentPhaseC", 0);
-            if (thing->thingClassId() == ev11RfidThingClassId)
-                thing->setStateValue("rfidEnrollmentActive", false);
         }
+        if (!reachable && isRfidThingClass(thing->thingClassId()))
+            thing->setStateValue("rfidEnrollmentActive", false);
+        updateEnrollmentAvailability(thing);
 
         if (!reachable && wasConnected && !isStaticThing(thing)) {
             const QHostAddress failedAddress = connection->modbusTcpMaster()->hostAddress();
@@ -822,10 +979,10 @@ void IntegrationPluginPcElectric::setupConnection(ThingSetupInfo *info)
             pluginStorage()->sync();
         }
 
-        if (thing->thingClassId() == ev11RfidThingClassId) {
+        if (isRfidThingClass(thing->thingClassId())) {
             const auto initializationConnection = std::make_shared<QMetaObject::Connection>();
             *initializationConnection = connect(connection, &PceWallbox::rfidInitializationFinished, thing,
-                    [thing, connection, initializationConnection](bool rfidReady) {
+                    [this, thing, connection, initializationConnection](bool rfidReady) {
                 QObject::disconnect(*initializationConnection);
                 if (!rfidReady) {
                     qCWarning(dcPcElectric()) << "Could not confirm the requested RFID operating mode.";
@@ -834,6 +991,7 @@ void IntegrationPluginPcElectric::setupConnection(ThingSetupInfo *info)
                 }
                 connection->startOperationalMode();
                 thing->setStateValue("connected", true);
+                publishAccessMode(thing, accessModeFromOperatingMode(connection->rfidOperatingMode()));
             });
 
             EV11ModbusTcpConnection::RfidOperatingMode operatingMode = EV11ModbusTcpConnection::RfidOperatingModeRemote;
@@ -856,7 +1014,13 @@ void IntegrationPluginPcElectric::setupConnection(ThingSetupInfo *info)
 
     connect(connection, &PceWallbox::rfidTagDetected, thing, [thing](const QString &code) {
         qCInfo(dcPcElectric()) << "Redacted RFID tag detected for" << thing->name();
-        thing->emitEvent(ev11RfidTagDetectedEventTypeId, {Param(ev11RfidTagDetectedEventCodeParamTypeId, code)});
+        if (thing->thingClassId() == ev11RfidThingClassId) {
+            thing->emitEvent(ev11RfidTagDetectedEventTypeId,
+                             {Param(ev11RfidTagDetectedEventCodeParamTypeId, code)});
+        } else if (thing->thingClassId() == ev11RfidNoMeterThingClassId) {
+            thing->emitEvent(ev11RfidNoMeterTagDetectedEventTypeId,
+                             {Param(ev11RfidNoMeterTagDetectedEventCodeParamTypeId, code)});
+        }
     });
     connect(connection, &PceWallbox::rfidEnrollmentActiveChanged, thing,
             [thing](bool active) {
@@ -894,6 +1058,7 @@ void IntegrationPluginPcElectric::setupConnection(ThingSetupInfo *info)
             && connection->chargingState() < PceWallbox::ChargingStateError;
         const bool wasPluggedIn = thing->stateValue("pluggedIn").toBool();
         thing->setStateValue("pluggedIn", pluggedIn);
+        updateEnrollmentAvailability(thing);
         thing->setStateValue("charging", connection->chargingState() == PceWallbox::ChargingStateC2);
 
         if (pluggedIn && !wasPluggedIn) {
@@ -993,7 +1158,7 @@ void IntegrationPluginPcElectric::setupConnection(ThingSetupInfo *info)
             thing->setStateValue("modeR37", connection->modeR37());
 
             // Energy information only available with meter and 0025
-            if (thing->thingClassId() == ev11ThingClassId || thing->thingClassId() == ev11RfidThingClassId) {
+            if (isMeterThingClass(thing->thingClassId())) {
                 thing->setStateValue("currentPower", connection->currentPower());
                 thing->setStateValue("sessionEnergy", connection->powerMeter0());
                 thing->setStateValue("totalEnergyConsumed", connection->totalEnergyConsumed());
@@ -1011,7 +1176,7 @@ void IntegrationPluginPcElectric::setupConnection(ThingSetupInfo *info)
         } else {
             // In firmware 0019 there is no current power register, depending on the CP state we can assume the car is consuming the amount
             // we adjusted, if the car is full, the CP state will change back to B2
-            if (thing->thingClassId() == ev11ThingClassId || thing->thingClassId() == ev11RfidThingClassId) {
+            if (isMeterThingClass(thing->thingClassId())) {
                 thing->setStateValue("sessionEnergy", connection->powerMeter0());
                 if (connection->chargingState() == PceWallbox::ChargingStateC2 && connection->currentPower() == 0) {
                     // We are currently chargin, but the wallbox reports 0 W (which is expected), let's calculate the theoretical power...
@@ -1028,20 +1193,6 @@ void IntegrationPluginPcElectric::setupConnection(ThingSetupInfo *info)
                 } else {
                     thing->setStateValue("currentPower", 0);
                 }
-            }
-        }
-
-        if (thing->thingClassId() == ev11RfidThingClassId) {
-            switch (connection->rfidOperatingMode()) {
-            case EV11ModbusTcpConnection::RfidOperatingModeDisabled:
-                thing->setSettingValue("rfidOperatingMode", "0 | Disabled");
-                break;
-            case EV11ModbusTcpConnection::RfidOperatingModeRemote:
-                thing->setSettingValue("rfidOperatingMode", "1 | Remote");
-                break;
-            case EV11ModbusTcpConnection::RfidOperatingModeLocal:
-                thing->setSettingValue("rfidOperatingMode", "2 | Local");
-                break;
             }
         }
 
@@ -1098,12 +1249,25 @@ void IntegrationPluginPcElectric::setupConnection(ThingSetupInfo *info)
         }
     });
 
-    connect(thing, &Thing::settingChanged, connection, [thing, connection](const ParamTypeId &paramTypeId, const QVariant &value) {
+    connect(thing, &Thing::settingChanged, connection, [this, thing, connection](const ParamTypeId &paramTypeId, const QVariant &value) {
+        if (paramTypeId == ev11RfidSettingsRfidOperatingModeParamTypeId
+                || paramTypeId == ev11RfidNoMeterSettingsRfidOperatingModeParamTypeId) {
+            if (m_accessModeSettingUpdates.contains(thing))
+                return;
+            EV11ModbusTcpConnection::RfidOperatingMode mode;
+            if (!rfidOperatingModeFromSettingValue(value.toString(), &mode)) {
+                publishAccessMode(thing, thing->stateValue("accessMode").toString());
+                return;
+            }
+            requestAccessMode(thing, accessModeFromOperatingMode(mode));
+            return;
+        }
         if (!connection->operational()) {
             qCWarning(dcPcElectric()) << "Ignoring setting change while the wallbox connection is not operational.";
             return;
         }
-        if (paramTypeId == ev11SettingsLedBrightnessParamTypeId || paramTypeId == ev11RfidSettingsLedBrightnessParamTypeId || paramTypeId == ev11NoMeterSettingsLedBrightnessParamTypeId) {
+        if (paramTypeId == ev11SettingsLedBrightnessParamTypeId || paramTypeId == ev11RfidSettingsLedBrightnessParamTypeId
+            || paramTypeId == ev11NoMeterSettingsLedBrightnessParamTypeId || paramTypeId == ev11RfidNoMeterSettingsLedBrightnessParamTypeId) {
             quint16 percentage = value.toUInt();
 
             qCDebug(dcPcElectric()) << "Setting LED brightness to" << percentage << "%";
@@ -1116,7 +1280,8 @@ void IntegrationPluginPcElectric::setupConnection(ThingSetupInfo *info)
 
                 qCDebug(dcPcElectric()) << "Successfully set led brightness to" << percentage << "%";
             });
-        } else if (paramTypeId == ev11SettingsDigitalInputModeParamTypeId || paramTypeId == ev11RfidSettingsDigitalInputModeParamTypeId || paramTypeId == ev11NoMeterSettingsDigitalInputModeParamTypeId) {
+        } else if (paramTypeId == ev11SettingsDigitalInputModeParamTypeId || paramTypeId == ev11RfidSettingsDigitalInputModeParamTypeId
+                   || paramTypeId == ev11NoMeterSettingsDigitalInputModeParamTypeId || paramTypeId == ev11RfidNoMeterSettingsDigitalInputModeParamTypeId) {
             QString mode = value.toString();
             qCDebug(dcPcElectric()) << "Setting Digital input mode to" << mode;
 
@@ -1144,7 +1309,8 @@ void IntegrationPluginPcElectric::setupConnection(ThingSetupInfo *info)
                 qCDebug(dcPcElectric()) << "Successfully set digital input mode to" << modeValue;
                 thing->setStateValue("digitalInputMode", modeValue);
             });
-        } else if (paramTypeId == ev11SettingsPhaseAutoSwitchPauseParamTypeId || paramTypeId == ev11RfidSettingsPhaseAutoSwitchPauseParamTypeId || paramTypeId == ev11NoMeterSettingsPhaseAutoSwitchPauseParamTypeId) {
+        } else if (paramTypeId == ev11SettingsPhaseAutoSwitchPauseParamTypeId || paramTypeId == ev11RfidSettingsPhaseAutoSwitchPauseParamTypeId
+                   || paramTypeId == ev11NoMeterSettingsPhaseAutoSwitchPauseParamTypeId || paramTypeId == ev11RfidNoMeterSettingsPhaseAutoSwitchPauseParamTypeId) {
             quint16 registerValue = value.toUInt();
 
             qCDebug(dcPcElectric()) << "Setting phase auto switch pause to" << registerValue << "s";
@@ -1157,7 +1323,8 @@ void IntegrationPluginPcElectric::setupConnection(ThingSetupInfo *info)
 
                 qCDebug(dcPcElectric()) << "Successfully set phase auto switch pause to" << registerValue << "s";
             });
-        } else if (paramTypeId == ev11SettingsPhaseAutoSwitchMinChargingTimeParamTypeId || paramTypeId == ev11RfidSettingsPhaseAutoSwitchMinChargingTimeParamTypeId || paramTypeId == ev11NoMeterSettingsPhaseAutoSwitchMinChargingTimeParamTypeId) {
+        } else if (paramTypeId == ev11SettingsPhaseAutoSwitchMinChargingTimeParamTypeId || paramTypeId == ev11RfidSettingsPhaseAutoSwitchMinChargingTimeParamTypeId
+                   || paramTypeId == ev11NoMeterSettingsPhaseAutoSwitchMinChargingTimeParamTypeId || paramTypeId == ev11RfidNoMeterSettingsPhaseAutoSwitchMinChargingTimeParamTypeId) {
             quint16 registerValue = value.toUInt();
 
             qCDebug(dcPcElectric()) << "Setting phase auto switch min charging current" << registerValue << "s";
@@ -1171,7 +1338,8 @@ void IntegrationPluginPcElectric::setupConnection(ThingSetupInfo *info)
                 qCDebug(dcPcElectric()) << "Successfully set phase auto switch min charging current to" << registerValue << "s";
                 //thing->setSettingValue("phaseAutoSwitchMinChargingTime", registerValue);
             });
-        } else if (paramTypeId == ev11SettingsForceChargingResumeParamTypeId || paramTypeId == ev11RfidSettingsForceChargingResumeParamTypeId || paramTypeId == ev11NoMeterSettingsForceChargingResumeParamTypeId) {
+        } else if (paramTypeId == ev11SettingsForceChargingResumeParamTypeId || paramTypeId == ev11RfidSettingsForceChargingResumeParamTypeId
+                   || paramTypeId == ev11NoMeterSettingsForceChargingResumeParamTypeId || paramTypeId == ev11RfidNoMeterSettingsForceChargingResumeParamTypeId) {
             quint16 registerValue = value.toBool() ? 1 : 0;
 
             qCDebug(dcPcElectric()) << "Setting force charging resume to" << registerValue;
@@ -1184,28 +1352,6 @@ void IntegrationPluginPcElectric::setupConnection(ThingSetupInfo *info)
 
                 qCDebug(dcPcElectric()) << "Successfully set force charging resume to" << registerValue;
                 //thing->setSettingValue("forceChargingResume", registerValue == 1 ? true : false);
-            });
-        } else if (paramTypeId == ev11RfidSettingsRfidOperatingModeParamTypeId) {
-            QString mode = value.toString();
-            qCInfo(dcPcElectric()) << "RFID operating mode setting requested for"
-                                   << thing->name() << "with value" << mode;
-
-            EV11ModbusTcpConnection::RfidOperatingMode modeValue;
-            if (!rfidOperatingModeFromSettingValue(mode, &modeValue)) {
-                qCWarning(dcPcElectric()) << "Unknown RFID operating mode value" << mode;
-                return;
-            }
-
-            QueuedModbusReply *reply = connection->setRfidOperatingModeAsync(modeValue);
-            connect(reply, &QueuedModbusReply::finished, thing, [reply, modeValue, thing]() {
-                if (reply->error() != QModbusDevice::NoError) {
-                    qCWarning(dcPcElectric()) << "Could not set RFID operating mode to" << modeValue << reply->errorString();
-                    return;
-                }
-
-                qCDebug(dcPcElectric()) << "Successfully set RFID operating mode to" << modeValue;
-                qCInfo(dcPcElectric()) << "RFID operating mode setting succeeded for"
-                                       << thing->name() << "with value" << modeValue;
             });
         }
     });
